@@ -57,6 +57,8 @@ static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static WHEEL_INVERT: AtomicBool = AtomicBool::new(false);
 static VEHICLE_AUTO_CENTER: AtomicBool = AtomicBool::new(true);
+/// `keyboard_driving` / `LARP_KEYBOARD_DRIVING` (off by default; `crate::vehicle`).
+static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 /// The capture was let go because the world map opened; taken back when it closes.
 static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
 
@@ -200,6 +202,7 @@ fn load_config() -> &'static Bindings {
         let mut auto_center = std::env::var("LARP_VEHICLE_AUTO_CENTER")
             .or_else(|_| std::env::var("DARNER_VEHICLE_AUTO_CENTER"))
             .map_or(true, |v| v.trim() != "0");
+        let mut keyboard_driving = std::env::var("LARP_KEYBOARD_DRIVING").is_ok_and(|v| v.trim() == "1");
 
         let mut custom: HashMap<String, String> = HashMap::new();
         let mut candidates: Vec<std::path::PathBuf> = Vec::new();
@@ -251,11 +254,15 @@ fn load_config() -> &'static Bindings {
         if let Some(v) = custom.get("vehicle_auto_center") {
             auto_center = !(v == "0" || v.eq_ignore_ascii_case("false"));
         }
+        if let Some(v) = custom.get("keyboard_driving") {
+            keyboard_driving = v == "1" || v.eq_ignore_ascii_case("true");
+        }
 
         SENS_BITS.store(sens.to_bits(), Ordering::Relaxed);
         INVERT_Y.store(invert_y, Ordering::Relaxed);
         WHEEL_INVERT.store(wheel_inv, Ordering::Relaxed);
         VEHICLE_AUTO_CENTER.store(auto_center, Ordering::Relaxed);
+        KEYBOARD_DRIVING.store(keyboard_driving, Ordering::Relaxed);
 
         let key_for = |names: &[&str], default: u8| -> Vec<u8> {
             for &name in names {
@@ -329,8 +336,81 @@ fn load_config() -> &'static Bindings {
     })
 }
 
+/// The keys mouse & keyboard binds to each gamepad control (`controls.ini`,
+/// or the defaults), first choice first: what the key-cap prompts show
+/// (`larp_game::prompts::use_bound_keys`). The right stick's directions are
+/// the mouse and are left out, so their prompts keep the stick's picture.
+pub fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    bound_keys_of(load_config())
+}
+
+fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    use larp_core::pad::PadControl as C;
+    // Virtual keys of the mouse buttons, as `prompts::key_label` names them.
+    const VK_LBUTTON: u8 = 0x01;
+    const VK_RBUTTON: u8 = 0x02;
+    const VK_MBUTTON: u8 = 0x04;
+    const VK_XBUTTON1: u8 = 0x05;
+    const VK_XBUTTON2: u8 = 0x06;
+
+    // In the order `load_config` binds them, which puts a control's named
+    // action (sprint, enter_vehicle, interact, ...) before its extra keys.
+    let keys = |bit: u32| -> Vec<u8> {
+        let mut found: Vec<u8> = Vec::new();
+        for &(vk, bound) in &cfg.buttons {
+            if bound == bit && !found.contains(&vk) {
+                found.push(vk);
+            }
+        }
+        found
+    };
+    let then = |mut first: Vec<u8>, more: &[u8]| -> Vec<u8> {
+        for &vk in more {
+            if !first.contains(&vk) {
+                first.push(vk);
+            }
+        }
+        first
+    };
+    vec![
+        (C::Menu, keys(MENU)),
+        (C::View, keys(VIEW)),
+        (C::A, keys(A)),
+        (C::B, keys(B)),
+        (C::X, keys(X)),
+        (C::Y, keys(Y)),
+        (C::Up, keys(UP)),
+        (C::Down, keys(DOWN)),
+        (C::Left, keys(LEFT)),
+        (C::Right, keys(RIGHT)),
+        (C::LeftShoulder, then(keys(LEFT_SHOULDER), &[VK_XBUTTON1])),
+        (C::RightShoulder, then(keys(RIGHT_SHOULDER), &[VK_XBUTTON2])),
+        (C::LeftStick, keys(LEFT_STICK)),
+        (C::RightStick, then(keys(RIGHT_STICK), &[VK_MBUTTON])),
+        // The mouse buttons are the triggers first (`mnk_pad`): aim and shoot.
+        (C::LeftTrigger, then(vec![VK_RBUTTON], &[cfg.left_trigger_vk])),
+        (C::RightTrigger, then(vec![VK_LBUTTON], &[cfg.right_trigger_vk])),
+        (C::LeftStickUp, vec![cfg.move_up]),
+        (C::LeftStickDown, vec![cfg.move_down]),
+        (C::LeftStickLeft, vec![cfg.move_left]),
+        (C::LeftStickRight, vec![cfg.move_right]),
+    ]
+}
+
 pub fn mouse_captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
+}
+
+pub(super) fn discard_motion() {
+    RAW_DX.store(0, Ordering::Relaxed);
+    RAW_DY.store(0, Ordering::Relaxed);
+    WHEEL_ACCUM.store(0, Ordering::Relaxed);
+    crate::mousehook::clear_motion();
+    let mut f = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
+    f.vx = 0.0;
+    f.vy = 0.0;
+    f.last = None;
+    f.last_motion = None;
 }
 
 /// The look sensitivity (`controls.ini` `sensitivity`, `LARP_MOUSE_SENS`; 1.0 by default),
@@ -338,6 +418,22 @@ pub fn mouse_captured() -> bool {
 pub fn look_sensitivity() -> f32 {
     let _ = load_config();
     f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(0.01)
+}
+
+/// Whether the title's vehicle camera auto-center stays (`vehicle_auto_center`,
+/// `LARP_VEHICLE_AUTO_CENTER`; on by default). Off, `crate::vehicle` holds
+/// the camera where the player left it.
+pub fn vehicle_auto_center() -> bool {
+    let _ = load_config();
+    VEHICLE_AUTO_CENTER.load(Ordering::Relaxed)
+}
+
+/// Whether keyboard driving is asked for (`keyboard_driving`,
+/// `LARP_KEYBOARD_DRIVING`; off by default). `crate::vehicle::keyboard_driving`
+/// says whether it is on.
+pub fn keyboard_driving_wanted() -> bool {
+    let _ = load_config();
+    KEYBOARD_DRIVING.load(Ordering::Relaxed)
 }
 
 /// Whether the mouse's vertical look is inverted (`invert_y`).
@@ -393,15 +489,7 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
             ClipCursor(std::ptr::null());
             while ShowCursor(1) < 0 {}
             MOUSE_BUTTONS.store(0, Ordering::Relaxed);
-            RAW_DX.store(0, Ordering::Relaxed);
-            RAW_DY.store(0, Ordering::Relaxed);
-            crate::mousehook::clear_motion();
-            if let Ok(mut f) = LOOK_FILTER.lock() {
-                f.vx = 0.0;
-                f.vy = 0.0;
-                f.last = None;
-                f.last_motion = None;
-            }
+            discard_motion();
             tracing::debug!("mouse: released");
         }
     }
@@ -474,10 +562,7 @@ pub fn handle_window_message(
             false
         }
         wm::WM_LBUTTONDOWN => {
-            if !CAPTURED.load(Ordering::Relaxed)
-                && (controls_mode() == ControlsMode::Mnk
-                    || !super::HOST_PAD_USED.load(Ordering::Relaxed))
-            {
+            if !CAPTURED.load(Ordering::Relaxed) && super::maps_keys() {
                 set_capture(hwnd, true);
                 return true;
             }
@@ -646,10 +731,14 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         }
     };
 
+    // Keyboard driving (`crate::vehicle`, opt-in): at the wheel Shift / Ctrl
+    // lean (below) instead of pressing what they are bound to.
+    let driving = crate::vehicle::keyboard_driving() && crate::vehicle::seat() == crate::vehicle::Seat::Driver;
+    let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
     let mut buttons = cfg
         .buttons
         .iter()
-        .filter(|(vk, _)| on(*vk) != 0.0)
+        .filter(|(vk, _)| !(driving && lean_key(*vk)) && on(*vk) != 0.0)
         .fold(0u32, |all, (_, bit)| all | bit);
 
     let mb = if CAPTURED.load(Ordering::Relaxed) {
@@ -676,6 +765,23 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     let mut left_trigger = if mb & MB_RIGHT != 0 { 1.0 } else { on(cfg.left_trigger_vk) };
     let mut right_trigger = if mb & MB_LEFT != 0 { 1.0 } else { on(cfg.right_trigger_vk) };
+    let mut left_y = on(cfg.move_up) - on(cfg.move_down);
+    if driving {
+        // Move up / down are gas / brake, Shift / Ctrl lean; the mouse's
+        // right / left buttons are the left / right shoulders (none while
+        // the weapon wheel is open).
+        left_trigger = on(cfg.left_trigger_vk).max(on(cfg.move_down));
+        right_trigger = on(cfg.right_trigger_vk).max(on(cfg.move_up));
+        left_y = on(0x10) - on(0x11);
+        if !crate::mousehook::is_radial_wheel_active() {
+            if mb & MB_RIGHT != 0 {
+                buttons |= LEFT_SHOULDER;
+            }
+            if mb & MB_LEFT != 0 {
+                buttons |= RIGHT_SHOULDER;
+            }
+        }
+    }
 
     // The world map's clicks (`crate::mapmouse`): short presses of A, B, X,
     // LB, RB and the triggers.
@@ -709,11 +815,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         smooth_mouse_stick(dx, dy, sens, INVERT_Y.load(Ordering::Relaxed))
     };
 
-    // If vehicle auto-center is disabled, keep tiny deadzone-breaking nudge only when moving
-    if !VEHICLE_AUTO_CENTER.load(Ordering::Relaxed) && rx.abs() < 0.02 && ry.abs() < 0.02 {
-        // Leave stick neutral
-    }
-
     // Keyboard arrow-style fallback for right stick (I/J/K/L) if mouse isn't moving
     if rx == 0.0 {
         rx = on(b'L') - on(b'J');
@@ -727,7 +828,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         left_trigger,
         right_trigger,
         left_x: on(cfg.move_right) - on(cfg.move_left),
-        left_y: on(cfg.move_up) - on(cfg.move_down),
+        left_y,
         right_x: rx,
         right_y: ry,
     }
@@ -762,6 +863,75 @@ mod tests {
         assert!(!key_held(&keys, 0xA1), "explicit RSHIFT must not match VK_LSHIFT");
         assert!(key_held(&keys, 0x11), "generic CTRL must match VK_RCONTROL");
         assert!(key_held(&keys, 0x12), "generic ALT must match VK_LMENU");
+    }
+
+    fn default_bindings() -> Bindings {
+        Bindings {
+            buttons: vec![
+                (0x1B, MENU),
+                (b'V', VIEW),
+                (0x10, A),
+                (0x0D, A),
+                (0x20, X),
+                (b'R', B),
+                (0x08, B),
+                (b'F', Y),
+                (b'E', RIGHT),
+                (0x27, RIGHT),
+                (0x09, LEFT_SHOULDER),
+                (b'Q', RIGHT_SHOULDER),
+                (0x11, LEFT_STICK),
+                (b'C', RIGHT_STICK),
+            ],
+            left_trigger_vk: b'Z',
+            right_trigger_vk: b'X',
+            move_up: b'W',
+            move_down: b'S',
+            move_left: b'A',
+            move_right: b'D',
+        }
+    }
+
+    fn keys_of(
+        bound: &[(larp_core::pad::PadControl, Vec<u8>)],
+        control: larp_core::pad::PadControl,
+    ) -> Vec<u8> {
+        bound
+            .iter()
+            .find(|(c, _)| *c == control)
+            .map(|(_, keys)| keys.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn prompts_get_the_keys_that_drive_each_control() {
+        use larp_core::pad::PadControl as C;
+        let bound = bound_keys_of(&default_bindings());
+        // Issue #62: the prompts named the stand-in pad's keys (Y, X, C, F, ...)
+        // while mouse & keyboard reads these.
+        assert_eq!(keys_of(&bound, C::Y), vec![b'F']);
+        assert_eq!(keys_of(&bound, C::X), vec![0x20]);
+        assert_eq!(keys_of(&bound, C::A), vec![0x10, 0x0D]);
+        assert_eq!(keys_of(&bound, C::Right), vec![b'E', 0x27]);
+        assert_eq!(keys_of(&bound, C::LeftStick), vec![0x11]);
+        assert_eq!(keys_of(&bound, C::RightStick), vec![b'C', 0x04]);
+        assert_eq!(keys_of(&bound, C::LeftShoulder), vec![0x09, 0x05]);
+        assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01, b'X']);
+        assert_eq!(keys_of(&bound, C::LeftTrigger), vec![0x02, b'Z']);
+        assert_eq!(keys_of(&bound, C::LeftStickUp), vec![b'W']);
+        // The mouse is the right stick: no keys, so its prompts stay a stick.
+        assert!(keys_of(&bound, C::RightStickUp).is_empty());
+    }
+
+    #[test]
+    fn a_key_bound_twice_to_one_control_is_listed_once() {
+        use larp_core::pad::PadControl as C;
+        let mut cfg = default_bindings();
+        cfg.buttons.push((b'F', Y));
+        cfg.right_trigger_vk = 0x01;
+        let bound = bound_keys_of(&cfg);
+        assert_eq!(keys_of(&bound, C::Y), vec![b'F']);
+        assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01]);
     }
 
     #[test]

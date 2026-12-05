@@ -18,7 +18,9 @@
 //! boundary before it makes the renderer's resources again
 //! (`larp_game::settings::When::Reset`).
 
+mod extra;
 mod file;
+mod look;
 mod menu;
 
 use std::path::{Path, PathBuf};
@@ -29,7 +31,8 @@ use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use menu::{
-    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input, is_open,
+    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad, input,
+    is_open,
 };
 
 /// An option's value: one of its choices, or `None`, the title's own (the
@@ -192,7 +195,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "0" if s.target == Target::Upscaler => Some(0.0),
             "1" => Some(1.0),
             "2" => Some(2.0),
-            "3" if s.target == Target::FrameGenerator => Some(3.0),
+            "3" => Some(3.0),
+            "4" if s.target == Target::FrameGenerator => Some(4.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -295,6 +299,8 @@ fn display_choice(target: Target, text: &str) -> String {
         "medium" => Some("menu.choice.medium"),
         "high" => Some("menu.choice.high"),
         "ultra" => Some("menu.choice.ultra"),
+        "native" => Some("menu.choice.native"),
+        "ultra quality" => Some("menu.choice.ultra_quality"),
         "quality" => Some("menu.choice.quality"),
         "balanced" => Some("menu.choice.balanced"),
         "performance" => Some("menu.choice.performance"),
@@ -324,6 +330,48 @@ fn ours_status(target: Target) -> String {
         Target::Language | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
         Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
+}
+
+pub use extra::{set_by_menu, shader_heap_is};
+
+/// The menu's own file beside the settings file (`menu::menu_file`).
+fn menu_path(settings: &Path) -> PathBuf {
+    settings.with_file_name("menu_style.ini")
+}
+
+/// The menu's own file as key and value.
+fn menu_values(settings: &Path) -> std::collections::BTreeMap<String, String> {
+    let text = std::fs::read_to_string(menu_path(settings)).unwrap_or_default();
+    text.lines()
+        .filter_map(|l| {
+            let (k, v) = l.split_once('=')?;
+            Some((k.trim().to_owned(), v.trim().to_owned()))
+        })
+        .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+        .collect()
+}
+
+/// A value of the menu's own file beside `settings`.
+pub fn menu_value(settings: &Path, key: &str) -> Option<String> {
+    menu_values(settings).remove(key)
+}
+
+/// The console chosen in the settings menu for the next start: true for
+/// Series S, false for Series X, none if not chosen.
+pub fn chosen_console(settings: &Path) -> Option<bool> {
+    match menu_value(settings, "console")?.as_str() {
+        "series-s" => Some(true),
+        "series-x" => Some(false),
+        _ => None,
+    }
+}
+
+static CONSOLE_FROM_COMMAND_LINE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the command line chose the console (the menu's choice is then
+/// not used).
+pub fn console_from_command_line(given: bool) {
+    CONSOLE_FROM_COMMAND_LINE.store(given, Ordering::Relaxed);
 }
 
 /// Writes the file's text, through a new file put in its place.
@@ -460,6 +508,10 @@ pub fn load(path: PathBuf) {
         }
     );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
+        if let Some(value) = o.written() {
+            let (width, height) = size_of(value);
+            larp_gpu::set_present_size(width, height);
+        }
         let given = match (&o.env, o.running) {
             (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
             (None, Some(i)) => format!("{} from {}", o.def.choices[i].text, path.display()),
