@@ -2006,21 +2006,12 @@ fn patch_camera_fov(address: u64, size: u64, aspect: f32) {
     // A buffer the GPU has taken (`crate::wcheap`): title memory there is stale, no longer what
     // the GPU reads, so neither reading nor writing it here would do anything meaningful.
     if crate::regions::touches_taken(address as usize, size as usize) {
-        static TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !TAKEN.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            tracing::info!(address = format_args!("{address:#x}"), size, "WIDE_FOV_DEBUG: touches_taken bailed");
-        }
         return;
     }
     let mut buf = vec![0u8; size as usize];
     if !crate::host::read_into(address as *const u8, &mut buf) {
-        static READ_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !READ_FAIL.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            tracing::info!(address = format_args!("{address:#x}"), size, "WIDE_FOV_DEBUG: read_into failed");
-        }
         return;
     }
-    static LOGGED_SHAPE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let mut at = 0usize;
     while at + 64 <= buf.len() {
         let mut m = [0f32; 16];
@@ -2029,11 +2020,7 @@ fn patch_camera_fov(address: u64, size: u64, aspect: f32) {
         }
         at += 4;
         let shape_matches = (0.0..1e-3).contains(&m[10]) && (m[11] + 1.0).abs() < 0.05 && (0.0..1.0).contains(&m[14]);
-        let m5_ok = m[5].is_finite() && m[5].abs() > 0.2 && m[5].abs() < 6.0;
-        if !LOGGED_SHAPE.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            tracing::info!(m10 = m[10], m11 = m[11], m14 = m[14], m5 = m[5], shape_matches, m5_ok, "WIDE_FOV_DEBUG: first shape test");
-        }
-        if !shape_matches || !m5_ok {
+        if !shape_matches || !(m[5].is_finite() && m[5].abs() > 0.2 && m[5].abs() < 6.0) {
             continue;
         }
         let want = m[5] / aspect;
@@ -4879,47 +4866,26 @@ impl State {
         if !*ON.get_or_init(|| std::env::var_os("LARP_WIDE_FOV").is_some_and(|v| v == "1")) {
             return;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            static NO_PIPELINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !NO_PIPELINE.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                tracing::info!("WIDE_FOV_DEBUG: no host_pipeline");
-            }
-            return;
-        };
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
         if !p.stages.iter().any(|s| s.shader.stage == "vertex") {
-            static NO_VERTEX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !NO_VERTEX.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                tracing::info!("WIDE_FOV_DEBUG: no vertex stage");
-            }
             return;
         }
         // Not `crate::host::shown_client_size()`: that's a live GetClientRect on the OS window,
         // which can catch the window mid-resize during startup and bake in a wrong, stale aspect
         // for good (the buffer this writes often moves to `crate::wcheap` right after, so later,
         // correct-aspect attempts get silently skipped by the `touches_taken` guard below).
-        // `REQUESTED_RESOLUTION` is the user's configured value, stable from the first frame
-        // regardless of which resolution code path services it (unlike `NATIVE_OUTPUT`, which
-        // `run.rs` only sets on the dedicated 3440x1440 path).
-        let Some(&(win_w, win_h)) = larp_core::REQUESTED_RESOLUTION.get() else {
-            static NO_RES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !NO_RES.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                tracing::info!("WIDE_FOV_DEBUG: REQUESTED_RESOLUTION not set");
-            }
-            return;
-        };
+        // `NATIVE_OUTPUT` is set once, early, before any title thread starts, for any requested
+        // custom resolution, so it's stable from the first frame.
+        let Some(&(win_w, win_h)) = larp_core::NATIVE_OUTPUT.get() else { return };
         if win_w == 0 || win_h == 0 {
             return;
         }
         let aspect = win_w as f32 / win_h as f32;
-        static SAW_CANDIDATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         for root in self.roots_ref(false) {
             let Root::Table(table) = root else { continue };
             for k in 0..16u64 {
                 let Some(View::Constant(address, size)) = crate::descriptor::view(table + k * 32) else { continue };
                 if size >= 64 {
-                    if !SAW_CANDIDATE.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                        tracing::info!(address = format_args!("{address:#x}"), size, aspect, "WIDE_FOV_DEBUG: calling patch_camera_fov");
-                    }
                     patch_camera_fov(address, u64::from(size).min(4096), aspect);
                 }
             }

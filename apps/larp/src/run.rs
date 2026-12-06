@@ -175,8 +175,6 @@ pub fn run(
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     if let Some(res) = larp_hle::settings::requested_resolution() {
-        let set_ok = larp_core::REQUESTED_RESOLUTION.set(res).is_ok();
-        tracing::info!(width = res.0, height = res.1, set_ok, "WIDE_FOV_DEBUG: REQUESTED_RESOLUTION set in run.rs");
         let series_s = matches!(console, Console::SeriesS);
         // Not just the dedicated 3440x1440 case: `ultrawide_output()` (mode table, render
         // scale, UI pool, settings propagation) is fully parameterized by `res`/`legacy` and
