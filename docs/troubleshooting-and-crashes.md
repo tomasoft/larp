@@ -85,7 +85,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Fix:**
   1. Open `Larp\data\7952987A\settings.ini` and **delete the `resolution = ...` line** so the game boots cleanly again.
   2. Keep Output Resolution at default (`3840x2160` on Series X, `1920x1080` on Series S) and use **`Upscaler Scale`** in the `F10` menu (`DLSS Quality` / `Balanced` / `Performance`) to adjust internal rendering resolution!
-  3. For **21:9 / 32:9 Ultrawide**, install the [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide) mod rather than editing `settings.ini` alone.
+  3. For **21:9 / 32:9 Ultrawide**, set `LARP_WIDE_FOV=1` (and optionally `LARP_HUD_STRETCH=1`) in `launch.ps1` — this widens the world camera FOV to match your monitor's aspect ratio natively. The [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide) mod is still needed for resolution support (the game asserts if you force an ultrawide resolution in `settings.ini`); `LARP_WIDE_FOV=1` handles the camera FOV on top of that.
 
 ### `+0x2219650` — Crashes During Boot Screens on Series S
 - **Registers:** `rdx = rdi = 0x882000`, `r8 = rsi = 0x10000`

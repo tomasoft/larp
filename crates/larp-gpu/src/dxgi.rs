@@ -219,8 +219,28 @@ struct Mode {
 }
 const _: () = assert!(size_of::<Mode>() == 32);
 
-/// Report the native mode selected at startup. Other profiles keep the
-/// console's default 4K display. The title enumerates one mode at 60 Hz.
+/// The size of the display the console reports: 3840x2160 (a console
+/// reports the television it is plugged into: a Series X on a 1080p set
+/// lists a 1080p mode).
+/// shortcut: not yet the host display's own size; make it so once a title
+/// is seen to render for the mode it is given.
+/// With an output size selected (the resolution setting or LARP_RESOLUTION,
+/// set before the title's DXGI init), that size is the mode reported: the
+/// title checks its setting against the modes it is given, and one not
+/// among them (5120x1440 on a 32:9 monitor) is asserted out.
+fn display_size() -> (u32, u32) {
+    static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let size = crate::output_mode::selected().unwrap_or((3840, 2160));
+        tracing::info!(width = size.0, height = size.1, "display: the mode reported to the title");
+        size
+    })
+}
+
+/// The console's mode list: one 4K mode at 60 Hz (the title looks
+/// for a 120 Hz one to allow 120 Hz frame intervals).
+/// shortcut: fixed mode, not the host display's; report the host's rates if
+/// a title paces by them.
 extern "system" fn modes(
     _: This,
     _format: u32,

@@ -60,6 +60,10 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_MOUSE_CAMERA` | `direct`, `1`, `native` | unset (right stick) | Opt-in direct 1:1 mouse camera (no stick deadzone/smoothing) ported from Darner; `LARP_MOUSE_CAMERA_SENS` sets radians per mouse count (default `0.0015`). |
 | `LARP_MAP_MOUSE` | `0` to disable | on (mouse & keyboard) | Mouse on the world map: click = waypoint, drag = pan, wheel = zoom, right click = back. |
 | `LARP_FIRST_PERSON` | `0`, `1` | `0` | The title's own first-person view (also the `F10` `first_person` row and `F7` in game). Game build 1.0.2.1 only. |
+| `LARP_WIDE_FOV` | `1` to enable | off | Ultrawide camera: widens the world's horizontal FOV to match the window's aspect ratio instead of the game's hardcoded 16:9. Set `1` for 21:9 / 32:9 support (the vertical FOV stays the same, only the horizontal widens). |
+| `LARP_HUD_STRETCH` | `1` to enable | off | Fills the full ultrawide width for the HUD / interface plane instead of keeping the game's native 16:9 aspect with pillarbox bars. Works alongside `LARP_WIDE_FOV=1`. |
+| `LARP_STRETCH` | `1` to enable | off | Disables all aspect-preserving letterbox/pillarbox bars: the back buffer, HUD, and overlays stretch to fill the window. |
+| `LARP_SCAN_PROJECTION` | `1` to enable | off | Scans every vertex shader's constant buffers for perspective projection matrices and logs candidates (hash, address, matrix values). Useful for finding the real camera matrix for `LARP_WIDE_FOV` patching. |
 
 ### Mods, AMD Workarounds, Performance & Diagnostics
 | Variable | Values | Default | Description |

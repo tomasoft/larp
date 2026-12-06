@@ -332,6 +332,12 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
         return None;
     }
     let win = crate::host::shown_client_size()?;
+    // HUD/interface plane: `LARP_HUD_STRETCH=1` fills the full ultrawide width
+    // instead of keeping the game's native 16:9 aspect with pillarbox bars.
+    static HUD_STRETCH: OnceLock<bool> = OnceLock::new();
+    if *HUD_STRETCH.get_or_init(|| std::env::var("LARP_HUD_STRETCH").is_ok_and(|v| v.trim() == "1")) {
+        return None;
+    }
     aspect_viewport_for(buf, win)
 }
 

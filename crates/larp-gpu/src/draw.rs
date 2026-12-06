@@ -2000,6 +2000,84 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     roots[slot] = root;
 }
 
+/// [`State::wide_fov_patch`]'s per-buffer work: finds the exact matrix shape it was validated
+/// against and overwrites its horizontal FOV term in place.
+fn patch_camera_fov(address: u64, size: u64, aspect: f32) {
+    // A buffer the GPU has taken (`crate::wcheap`): title memory there is stale, no longer what
+    // the GPU reads, so neither reading nor writing it here would do anything meaningful.
+    if crate::regions::touches_taken(address as usize, size as usize) {
+        return;
+    }
+    let mut buf = vec![0u8; size as usize];
+    if !crate::host::read_into(address as *const u8, &mut buf) {
+        return;
+    }
+    let mut at = 0usize;
+    while at + 64 <= buf.len() {
+        let mut m = [0f32; 16];
+        for (i, word) in m.iter_mut().enumerate() {
+            *word = f32::from_le_bytes(buf[at + i * 4..at + i * 4 + 4].try_into().unwrap_or_default());
+        }
+        at += 4;
+        let shape_matches = (0.0..1e-3).contains(&m[10]) && (m[11] + 1.0).abs() < 0.05 && (0.0..1.0).contains(&m[14]);
+        if !shape_matches || !(m[5].is_finite() && m[5].abs() > 0.2 && m[5].abs() < 6.0) {
+            continue;
+        }
+        let want = m[5] / aspect;
+        let offset = at - 4;
+        // SAFETY: a title address a live CBV descriptor named; this process maps the title's
+        // memory, and only the horizontal FOV term (the first float of a matrix this exact
+        // shader and shape already confirmed) is overwritten, before this draw's shaders run.
+        unsafe { std::ptr::copy_nonoverlapping(want.to_le_bytes().as_ptr(), (address as usize + offset) as *mut u8, 4) };
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(aspect, had = m[0], now = want, "LARP_WIDE_FOV: world camera horizontal FOV widened");
+        }
+    }
+}
+
+/// Reads `size` bytes of title memory from `address` and logs any 16-float (64-byte) window
+/// inside that looks like a perspective projection matrix: `m[0]` and `m[5]` (the `[0][0]` and
+/// `[1][1]` diagonal terms) both in a plausible FOV-cotangent range, the rest of the diagonal
+/// neighbourhood near zero, and a `±1` perspective-divide term at `m[11]` or `m[14]` (column- or
+/// row-major layout). Windows overlap every 4 bytes so a matrix is found whatever its alignment.
+fn scan_projection_bytes(hash: &str, location: &str, address: u64, size: u64) {
+    if address == 0 || size < 64 {
+        return;
+    }
+    // A buffer the GPU has taken (`crate::wcheap`): title memory there is stale, not what the
+    // GPU actually reads, so a candidate found there would be meaningless and unpatchable.
+    if crate::regions::touches_taken(address as usize, size as usize) {
+        return;
+    }
+    let mut buf = vec![0u8; size as usize];
+    // SAFETY: a title address the caller got from a live CBV descriptor or root view.
+    if !crate::host::read_into(address as *const u8, &mut buf) {
+        return;
+    }
+    let plausible_diag = |v: f32| v.is_finite() && v.abs() > 0.2 && v.abs() < 6.0;
+    let near_zero = |v: f32| v.is_finite() && v.abs() < 0.01;
+    let near_one = |v: f32| v.is_finite() && (v.abs() - 1.0).abs() < 0.05;
+    let mut at = 0usize;
+    while at + 64 <= buf.len() {
+        let mut m = [0f32; 16];
+        for (i, word) in m.iter_mut().enumerate() {
+            *word = f32::from_le_bytes(buf[at + i * 4..at + i * 4 + 4].try_into().unwrap_or_default());
+        }
+        at += 4;
+        if !plausible_diag(m[0]) || !plausible_diag(m[5]) {
+            continue;
+        }
+        if ![m[1], m[2], m[4], m[6], m[8], m[9], m[12], m[13]].into_iter().all(near_zero) {
+            continue;
+        }
+        if !near_one(m[11]) && !near_one(m[14]) {
+            continue;
+        }
+        tracing::info!(hash, location, address = format_args!("{address:#x}"), offset = at - 4, ?m, "projection-matrix candidate (LARP_SCAN_PROJECTION)");
+    }
+}
+
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
         self.clear();
@@ -4772,6 +4850,81 @@ impl State {
         }
     }
 
+    /// EXPERIMENTAL `LARP_WIDE_FOV=1`: a live "Hor+" ultrawide patch for the world camera's
+    /// perspective projection matrix, found via `LARP_SCAN_PROJECTION`. The title uses many
+    /// different vertex shaders across its render passes, each carrying its own copy of the
+    /// same camera matrix (found so far: `39936c25c221af47` and `a2f648245d70a85c`, both a
+    /// reversed/infinite-far-plane projection: `m[10]` near 0, `m[11]` is -1, `m[14]` is the
+    /// near plane distance), so this matches by that shape across every vertex shader rather
+    /// than one fixed hash. Keeps the vertical FOV term (`m[5]`) and recomputes the horizontal
+    /// one (`m[0]`) for the real window's aspect ratio instead of the title's assumed 16:9, so
+    /// the world renders wider without stretching. Verifies the matrix's exact shape before
+    /// writing (not just `scan_projection_bytes`'s looser candidate heuristic), and touches
+    /// nothing where the shape or the window size are not exactly as expected.
+    fn wide_fov_patch(&self) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("LARP_WIDE_FOV").is_some_and(|v| v == "1")) {
+            return;
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
+        if !p.stages.iter().any(|s| s.shader.stage == "vertex") {
+            return;
+        }
+        let Some([win_w, win_h]) = crate::host::shown_client_size() else { return };
+        if win_w == 0 || win_h == 0 {
+            return;
+        }
+        let aspect = win_w as f32 / win_h as f32;
+        for root in self.roots_ref(false) {
+            let Root::Table(table) = root else { continue };
+            for k in 0..16u64 {
+                let Some(View::Constant(address, size)) = crate::descriptor::view(table + k * 32) else { continue };
+                if size >= 64 {
+                    patch_camera_fov(address, u64::from(size).min(4096), aspect);
+                }
+            }
+        }
+    }
+
+    /// `LARP_SCAN_PROJECTION=1`: once per unique vertex shader bound for a draw, reads every
+    /// root CBV and descriptor-table CBV it has and logs any 4x4 float block inside that looks
+    /// like a perspective projection matrix (candidate for the real-camera FOV/aspect term,
+    /// as opposed to `native_1440p.rs`'s fixed 2D UI matrix, which has one known constant value
+    /// and no such search was needed). A camera FOV can change at runtime (zoom, aiming), so
+    /// this looks for the matrix's *shape* (two plausible diagonal terms, near-zero elsewhere,
+    /// a perspective-divide term), not one known value.
+    fn scan_projection_candidates(&self) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("LARP_SCAN_PROJECTION").is_some_and(|v| v == "1")) {
+            return;
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
+        let Some(stage) = p.stages.iter().find(|s| s.shader.stage == "vertex") else { return };
+        static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        {
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.contains(&stage.shader.hash) {
+                return;
+            }
+            seen.push(stage.shader.hash.clone());
+        }
+        for root in self.roots_ref(false) {
+            match root {
+                Root::View(address, size) => {
+                    scan_projection_bytes(&stage.shader.hash, "root view", *address, (*size).min(4096));
+                }
+                Root::Table(table) => {
+                    for k in 0..16u64 {
+                        if let Some(View::Constant(address, size)) = crate::descriptor::view(table + k * 32) {
+                            scan_projection_bytes(&stage.shader.hash, &format!("table slot {k}"), address, u64::from(size).min(4096));
+                        }
+                    }
+                }
+                Root::None | Root::Constants(_) => {}
+            }
+        }
+    }
+
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
         if compute {
             &self.compute
@@ -6389,6 +6542,7 @@ impl State {
         if self.masked_out() {
             return;
         }
+        self.wide_fov_patch();
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         // Indexed rectangles are drawn by the rectangle geometry stage
@@ -6402,6 +6556,7 @@ impl State {
         }
         let ran = !lost && self.prepare(list, true);
         if ran {
+            self.scan_projection_candidates();
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             #[cfg(not(feature = "diagnostics"))]

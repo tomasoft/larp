@@ -39,6 +39,18 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `LARP_FPS=<n>` (1..=1000): paces every tick at `1_000_000 / n`
+/// microseconds instead of whatever the title asks `set_interval` for (its
+/// own choice is still logged). Unset: the title's own request stands, as
+/// before.
+fn fps_override() -> Option<Duration> {
+    static OVERRIDE: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let fps = std::env::var("LARP_FPS").ok()?.trim().parse::<u32>().ok()?;
+        (1..=1000).contains(&fps).then(|| Duration::from_micros(1_000_000 / u64::from(fps)))
+    })
+}
+
 /// Device method: a frame every `length` microseconds. The period is how
 /// many intervals a frame may take to reach the display (pipeline depth),
 /// not part of the rate.
@@ -49,11 +61,12 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
+    let asked = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    tracing::info!(?interval, "frame interval: asked by the title");
+    let interval = fps_override().unwrap_or(asked);
+    tracing::info!(?asked, ?interval, overridden = fps_override().is_some(), "frame interval: asked by the title");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
