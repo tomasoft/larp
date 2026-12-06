@@ -250,10 +250,13 @@ pub const SETTINGS: &[Setting] = &[
         // 5120x1440 is ours, for 32:9 monitors: not among the title's
         // five, so its display mode becomes a listed one while its
         // targets follow the setting as it is; pair it with
-        // LARP_WIDE_FOV=1, whose camera is 16:9 without it.
+        // LARP_WIDE_FOV=1, whose camera is 16:9 without it. 2560x720 is
+        // the same (half-size, same 32:9 aspect, for a lower-cost render
+        // stretched to fill the panel via GPU/borderless scaling).
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
             c("5120x1440", size(5120, 1440)),
+            c("2560x720", size(2560, 720)),
             c("3840x2160", size(3840, 2160)),
             c("3440x1440", size(3440, 1440)),
             c("2560x1440", size(2560, 1440)),

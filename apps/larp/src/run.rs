@@ -175,24 +175,29 @@ pub fn run(
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     if let Some(res) = larp_hle::settings::requested_resolution() {
+        let set_ok = larp_core::REQUESTED_RESOLUTION.set(res).is_ok();
+        tracing::info!(width = res.0, height = res.1, set_ok, "WIDE_FOV_DEBUG: REQUESTED_RESOLUTION set in run.rs");
         let series_s = matches!(console, Console::SeriesS);
-        if res == (3440, 1440) {
-            let legacy = if std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").as_deref() == Ok("1") {
-                anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
-                let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
-                    .context("HUD dimensions exceed supported texture limits")?;
-                crate::hud_virtual::install(image.base(), &hash, &original, res)?;
-                size
-            } else {
-                (3840, 2160)
-            };
-            // SAFETY: the mapped image is live and no title thread has started.
-            unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res, legacy)? };
-            let _ = larp_core::NATIVE_OUTPUT.set(res);
-            println!("resolution     native SDR display mode {}x{}", res.0, res.1);
+        // Not just the dedicated 3440x1440 case: `ultrawide_output()` (mode table, render
+        // scale, UI pool, settings propagation) is fully parameterized by `res`/`legacy` and
+        // carries no 3440x1440-specific assumption. `ui_pool_for_resolution()` alone only fixes
+        // the documented `+0x247af2d` assert; it never updates the title's own internal
+        // display-mode table or render scale, which left some other, undocumented capacity
+        // check (`+0x56a2afd`) still sized for the stock mode — reproduced identically at both
+        // 5120x1440 and 2560x720 regardless of UI pool size, so it wasn't a pool-size problem.
+        let legacy = if std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").as_deref() == Ok("1") {
+            anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
+            let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
+                .context("HUD dimensions exceed supported texture limits")?;
+            crate::hud_virtual::install(image.base(), &hash, &original, res)?;
+            size
         } else {
-            crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
-        }
+            (3840, 2160)
+        };
+        // SAFETY: the mapped image is live and no title thread has started.
+        unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res, legacy)? };
+        let _ = larp_core::NATIVE_OUTPUT.set(res);
+        println!("resolution     native SDR display mode {}x{}", res.0, res.1);
     }
     drop(original);
     larp_loader::report_crashes();
